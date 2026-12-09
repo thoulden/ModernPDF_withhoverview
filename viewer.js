@@ -28,7 +28,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
     const PRINT_UNITS = PRINT_RESOLUTION / 72;
     // Magic numbers moved to top for clarity
     const PIN_SIZE = 28; // Comment pin width/height in pixels
-    const PAGE_WINDOW_SPAN = 50; // Number of pages to render around current page
+    const PAGE_WINDOW_SPAN = 2; // Nearby pages only; prefer the current page first.
+    let defaultPageBox = null;
     const SCROLL_THROTTLE_MS = 90; // Milliseconds to throttle scroll events
     let readerMode = false, readerPrevScale = 1, currentPageIndex = 0;
     let dpr = window.devicePixelRatio || 1;
@@ -285,21 +286,104 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
       const heading = lines[start];
       const end = lines.findIndex((line, i) => i > start && Math.abs(line.left - heading.left) <= 42
         && (PROOF.test(line.text) || STATEMENT.test(line.text)));
-      if (end < 0) return { heading };
-      const body = lines.slice(start, end);
+      let stop = end;
+      if (stop < 0) {
+        // A short example may finish at a paragraph break or the page footer.
+        for (let i = start + 1; i < lines.length && i - start <= 12; i++) {
+          const prior = lines[i - 1];
+          const next = lines[i];
+          if (/[.!?]$/.test(prior.text) && next.top - prior.bottom >= 9) {
+            stop = i;
+            break;
+          }
+        }
+      }
+      if (stop < 0 && lines.length - start <= 12 && /[.!?]$/.test(lines.at(-1).text)) stop = lines.length;
+      if (stop < 0) return { heading };
+      const body = lines.slice(start, stop);
       // Do not claim an exact crop if another column may share these rows.
       if (body.some(line => line.left < heading.left - 55)) return { heading };
       const bottom = Math.max(...body.map(line => line.bottom));
-      if (bottom >= lines[end].top) return { heading };
+      const nextTop = lines[stop]?.top ?? Infinity;
+      if (bottom >= nextTop) return { heading };
       return {
         heading,
         bounds: {
           left: Math.min(...body.map(line => line.left)) - 12,
           right: Math.max(...body.map(line => line.right)) + 12,
           top: heading.top - 5,
-          bottom: Math.min(bottom + 5, lines[end].top)
+          bottom: Math.min(bottom + 5, nextTop)
         }
       };
+    }
+
+    function findDisplayCrop(lines, point, dest, pageWidth) {
+      if (typeof dest !== 'string') return null;
+      const match = /^(equation|eq|figure|fig)\.(.+)$/i.exec(dest);
+      if (!match) return null;
+      const equation = /^eq/i.test(match[1]);
+      const label = match[2];
+      const candidates = lines.map((line, i) => ({ line, i })).filter(({ line }) => equation
+        ? line.text.endsWith(`(${label})`)
+        : line.text.toLowerCase().startsWith(`figure ${label.toLowerCase()}.`));
+      candidates.sort((a, b) => (point ? Math.abs(a.line.y - point.y) - Math.abs(b.line.y - point.y) : 0));
+      if (!candidates.length) return null;
+      const { line, i } = candidates[0];
+      if (equation) {
+        // A parenthesized citation in prose is not an equation label at the right margin.
+        const rightEdge = Math.max(...lines.map(row => row.right));
+        if (line.right < rightEdge - 22) return null;
+        let first = i, last = i;
+        const displayLine = row => row.left > pageWidth * 0.22;
+        while (first > 0 && i - first < 5 && displayLine(lines[first - 1])
+          && lines[first].top - lines[first - 1].bottom < 9) first--;
+        while (last + 1 < lines.length && last - i < 5 && displayLine(lines[last + 1])
+          && lines[last + 1].top - lines[last].bottom < 9) last++;
+        const body = lines.slice(first, last + 1);
+        return { left: Math.min(...body.map(row => row.left)) - 18,
+          right: Math.max(...body.map(row => row.right)) + 12,
+          top: Math.max(lines[first - 1]?.bottom ?? 0, body[0].top - 7),
+          bottom: Math.min(lines[last + 1]?.top ?? Infinity, body.at(-1).bottom + 7) };
+      }
+      let last = i;
+      while (last + 1 < lines.length && last - i < 4
+        && lines[last + 1].top - lines[last].bottom < 7
+        && Math.abs(lines[last + 1].left - line.left) < 35) last++;
+      // Captions in this style sit below the illustration. A preceding full-width
+      // prose line provides a safer upper bound than the caption anchor alone.
+      const before = lines.slice(0, i).findLast(row => row.right - row.left > pageWidth * 0.49);
+      const top = Math.max(0, line.top - 300, before ? before.bottom + 5 : 0);
+      if (line.top - top < 24) return null;
+      return { left: pageWidth * 0.12, right: pageWidth * 0.88,
+        top, bottom: lines[last].bottom + 7 };
+    }
+
+    function trimFigureSides(canvas, scale, cssScale) {
+      const ctx = canvas.getContext('2d');
+      const { width, height } = canvas;
+      const pixels = ctx.getImageData(0, 0, width, height).data;
+      let left = width, right = 0;
+      for (let y = 0; y < height; y++) {
+        for (let x = 0, j = y * width * 4; x < width; x++, j += 4) {
+          if (pixels[j + 3] > 100 && Math.min(pixels[j], pixels[j + 1], pixels[j + 2]) < 180) {
+            left = Math.min(left, x);
+            right = Math.max(right, x);
+          }
+        }
+      }
+      if (right <= left) return canvas;
+      const pad = Math.ceil(12 * scale);
+      left = Math.max(0, left - pad);
+      right = Math.min(width, right + pad + 1);
+      const cropWidth = right - left;
+      if (cropWidth >= width - pad) return canvas;
+      const cropped = document.createElement('canvas');
+      cropped.width = cropWidth;
+      cropped.height = height;
+      cropped.style.width = `${cropWidth * cssScale / scale}px`;
+      cropped.style.height = canvas.style.height;
+      cropped.getContext('2d').drawImage(canvas, left, 0, cropWidth, height, 0, 0, cropWidth, height);
+      return cropped;
     }
 
     function destinationPoint(viewport, pageView, dest) {
@@ -348,7 +432,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         const statement = findStatement(lines, point, dest);
         const targetTop = statement ? statement.heading.top - 5 : point ? point.y - 18 : 0;
         const contextTop = Math.max(0, Math.min(base.height - 35, targetTop));
-        const bounds = statement?.bounds || {
+        const display = findDisplayCrop(lines, point, dest, base.width);
+        const framed = statement?.bounds || display;
+        const bounds = framed || {
           left: 0, right: base.width, top: contextTop, bottom: Math.min(base.height, contextTop + 260)
         };
         const left = Math.max(0, bounds.left);
@@ -366,8 +452,6 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         canvas.height = Math.ceil(height * scale);
         canvas.style.width = `${width * cssScale}px`;
         canvas.style.height = `${height * cssScale}px`;
-        canvas.setAttribute('role', 'img');
-        canvas.setAttribute('aria-label', statement?.bounds ? 'Rendered PDF statement' : 'Rendered PDF context');
         request.renderTask = page.render({
           canvasContext: canvas.getContext('2d'),
           viewport: page.getViewport({ scale }),
@@ -376,8 +460,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         });
         await request.renderTask.promise;
         request.renderTask = null;
-        const children = statement?.bounds ? [canvas] :
-          [previewNotice('Context preview', 'link-preview-caption'), canvas];
+        const image = display && typeof dest === 'string' && /^fig(?:ure)?\./i.test(dest)
+          ? trimFigureSides(canvas, scale, cssScale) : canvas;
+        image.setAttribute('role', 'img');
+        image.setAttribute('aria-label', statement?.bounds ? 'Rendered PDF statement' :
+          display ? 'Rendered PDF figure or equation' : 'Rendered PDF context');
+        const children = framed ? [image] :
+          [previewNotice('Context preview', 'link-preview-caption'), image];
         showPreviewContent(tooltip, request, ...children);
       } catch (err) {
         if (activePreview !== request || pdfDoc !== doc) return;
@@ -756,41 +845,55 @@ async function renderWindowAroundCurrent(){
   if(!pdfDoc) return;
   const [start, end] = pageWindow(currentPageIndex);
 
-  // Ensure wrappers exist for layout stability
-  for (let i = 1; i <= pdfDoc.numPages; i++) ensurePageSlot(i);
-
-  // Paint only current page +/- predefined span above 
-  const tasks = [];
-  for (let i = start; i <= end; i++) {
-    const slot = pages[i-1];
-    const needsPaint = !slot._painted || slot._scale !== currentScale || slot._dpr !== dpr;
-    if (needsPaint) {
-      tasks.push(
-        renderPage(i).then(async () => {
-          slot._painted = true; slot._scale = currentScale; slot._dpr = dpr;
-          if (currentTool === 'selectText') await renderTextLayer(i);
-        })
-      );
-    }
+  const scale = currentScale;
+  const density = dpr;
+  const center = currentPageIndex + 1;
+  const paint = i => {
+    const slot = ensurePageSlot(i);
+    if (slot.paint?.scale === scale && slot.paint?.density === density) return slot.paint.promise;
+    if (slot.renderTask) slot.renderTask.cancel();
+    const paint = { scale, density, promise: null };
+    slot.paint = paint;
+    paint.promise = renderPage(i, slot, paint).then(async rendered => {
+      if (rendered && currentTool === 'selectText' && slot.paint === paint) await renderTextLayer(i);
+    }).catch(err => {
+      if (slot.paint === paint) slot.paint = null;
+      if (err?.name !== 'RenderingCancelledException') console.warn('Page render failed', i, err);
+    });
+    return paint.promise;
+  };
+  await paint(center);
+  if (center !== currentPageIndex + 1 || scale !== currentScale || density !== dpr) return;
+  for (let i = start; i <= end; i++) if (i !== center) void paint(i);
+  for (const slot of pages) {
+    if (!slot?.paint || Math.abs(slot.num - center) <= PAGE_WINDOW_SPAN + 3) continue;
+    slot.paint = null;
+    slot.renderTask?.cancel();
+    slot.pdfRenderToken++;
+    slot.pdfLayer.replaceChildren();
+    slot.canvas.width = slot.canvas.height = 1;
   }
-  await Promise.all(tasks);
+}
+
+function pageAtY(y) {
+  if (readerMode) return pages[currentPageIndex]?.canvas.parentElement;
+  let lo = 0, hi = pages.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (pages[mid].canvas.parentElement.getBoundingClientRect().bottom < y) lo = mid + 1;
+    else hi = mid;
+  }
+  const next = pages[lo]?.canvas.parentElement;
+  const prev = pages[lo - 1]?.canvas.parentElement;
+  return prev && next && next.getBoundingClientRect().top - y > y - prev.getBoundingClientRect().bottom ? prev : next;
 }
 
 // Purpose: Updates current page index based on scroll position
 function updateCurrentPageFromScroll(){
   if(!pdfDoc) return;
-  const wraps = pagesEl.querySelectorAll('.page');
-  let bestIndex = currentPageIndex, bestDist = Infinity;
   const container = mainEl.getBoundingClientRect();
-  const targetY = container.top + container.height/2;
-
-  wraps.forEach(w=>{
-    const r = w.getBoundingClientRect();
-    const cy = r.top + r.height/2;
-    const d = Math.abs(cy - targetY);
-    if (d < bestDist) { bestDist = d; bestIndex = (parseInt(w.dataset.page,10) - 1); }
-  });
-
+  const wrap = pageAtY(container.top + mainEl.clientHeight / 2);
+  const bestIndex = wrap ? Number(wrap.dataset.page) - 1 : currentPageIndex;
   if (bestIndex !== currentPageIndex) {
     currentPageIndex = bestIndex;
     updatePageInfo();
@@ -925,7 +1028,7 @@ mainEl.addEventListener('scroll', ()=>{
           slot.pdfLayer.style.pointerEvents = shouldBlockPdfLayer ? 'none' : 'auto';
         }
       });
-      if (selecting) renderTextLayersForAll();
+      if (selecting) void renderTextLayersInWindow();
     }
 
     // Purpose: Sets the currently selected annotation element
@@ -990,7 +1093,17 @@ mainEl.addEventListener('scroll', ()=>{
       pages[num - 1] = slot;
 
       attachLayerEvents(layer, num);
+      sizePageSlot(slot);
       return slot;
+    }
+
+    function sizePageSlot(slot) {
+      const width = (slot.baseW || defaultPageBox?.width || 612) * currentScale;
+      const height = (slot.baseH || defaultPageBox?.height || 792) * currentScale;
+      const wrap = slot.canvas.parentElement;
+      wrap.style.width = slot.canvas.style.width = `${width}px`;
+      wrap.style.height = slot.canvas.style.height = `${height}px`;
+      slot.layer.style.transform = `scale(${currentScale})`;
     }
 
     // Purpose: Cancels all active page rendering tasks
@@ -1043,28 +1156,24 @@ function goToPageNumber(n){
     }
 
     // Purpose: Renders a single PDF page to canvas with annotations
- async function renderPage(num) {
-  const page = await pdfDoc.getPage(num);
+ async function renderPage(num, slot, paint) {
+  const doc = pdfDoc;
+  const page = await doc.getPage(num);
+  if (pdfDoc !== doc || slot.paint !== paint || paint.scale !== currentScale) return false;
   const base = page.getViewport({ scale: 1 });
   // Create viewport at logical scale for UI calculations
   const logicalViewport = page.getViewport({ scale: currentScale });
   // Create viewport at physical (DPR-scaled) resolution for crisp rendering
-  const viewport = page.getViewport({ scale: currentScale * dpr });
-  const slot = ensurePageSlot(num);
-
-  const wrap = slot.canvas.parentElement;
-  if (wrap) {
-    wrap.style.setProperty(
-      'contain-intrinsic-size',
-      `${Math.ceil(logicalViewport.width)}px ${Math.ceil(logicalViewport.height)}px`
-    );
+  const viewport = page.getViewport({ scale: paint.scale * paint.density });
+  const previousTask = slot.renderTask;
+  if (previousTask) {
+    previousTask.cancel();
+    await previousTask.promise.catch(() => {});
+    if (pdfDoc !== doc || slot.paint !== paint || paint.scale !== currentScale) return false;
   }
   slot.baseW = base.width;
   slot.baseH = base.height;
-
-  // CSS size is logical pixels (what user sees)
-  slot.canvas.style.width = `${logicalViewport.width}px`;
-  slot.canvas.style.height = `${logicalViewport.height}px`;
+  sizePageSlot(slot);
 
   // Canvas buffer is physical pixels (for crisp rendering)
   const rw = Math.ceil(viewport.width);
@@ -1094,17 +1203,16 @@ function goToPageNumber(n){
     viewport,
     annotationMode: pdfjsLib?.AnnotationMode?.DISABLE || 0
   };
-  slot.renderTask = page.render(renderParams);
-
+  const task = slot.renderTask = page.render(renderParams);
   try {
-    await slot.renderTask.promise;
-  } catch (e) {
-    if (!(e && e.name === 'RenderingCancelledException')) throw e;
+    await task.promise;
   } finally {
-    slot.renderTask = null;
+    if (slot.renderTask === task) slot.renderTask = null;
   }
 
+  if (slot.paint !== paint || paint.scale !== currentScale) return false;
   await renderPdfAnnotations(slot, page, logicalViewport);
+  return true;
 }
 
     // Purpose: Renders the text selection layer for a page
@@ -1209,12 +1317,10 @@ function goToPageNumber(n){
       }
     }
 
-    // Purpose: Renders text selection layers for all pages in the document
-    async function renderTextLayersForAll() {
+    async function renderTextLayersInWindow() {
       if (!pdfDoc) return;
-      for (let i = 1; i <= pdfDoc.numPages; i++) {
-        await renderTextLayer(i);
-      }
+      const [start, end] = pageWindow(currentPageIndex);
+      await Promise.all(Array.from({ length: end - start + 1 }, (_, i) => renderTextLayer(start + i)));
     }
 
     // Purpose: Re-renders all pages and annotations after scale or state changes
@@ -1244,7 +1350,7 @@ function goToPageNumber(n){
 
         for (let i=1; i<=pdfDoc.numPages; i++) { ensurePageSlot(i); }
         await renderWindowAroundCurrent();
-        if (currentTool === 'selectText') await renderTextLayersForAll();
+        if (currentTool === 'selectText') await renderTextLayersInWindow();
 
         rehydrateAnnotations();
 
@@ -1291,8 +1397,8 @@ function goToPageNumber(n){
     }
 
     // Purpose: Imports existing comment annotations from the PDF document
-    async function importPdfComments() {
-      if (!pdfDoc) return;
+    async function importPdfComments(doc = pdfDoc) {
+      if (!doc) return;
 
       let maxId = nextAnnoId;
       for (const key in annotations) {
@@ -1300,12 +1406,8 @@ function goToPageNumber(n){
         if (Array.isArray(list)) for (const a of list) if (a.id >= maxId) maxId = a.id + 1;
       }
 
-      // Process all pages in parallel
-      const pagePromises = [];
-      for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
-        pagePromises.push(
-          (async (pNum) => {
-            const page = await pdfDoc.getPage(pNum);
+      async function readPageComments(pNum) {
+            const page = await doc.getPage(pNum);
             const vp = page.getViewport({ scale: 1 });
             const ph = vp.height;
 
@@ -1384,14 +1486,17 @@ function goToPageNumber(n){
               }
             }
             return { pageNum: pNum, annotations: pageAnnotations };
-          })(pageNum)
-        );
       }
-
-      // Wait for all pages to complete
-      const results = await Promise.all(pagePromises);
-      
-      // Now assign IDs and add to annotations object
+      const results = [];
+      for (let first = 1; first <= doc.numPages && pdfDoc === doc; first += 4) {
+        const batch = Array.from({ length: Math.min(4, doc.numPages - first + 1) },
+          (_, i) => readPageComments(first + i));
+        results.push(...await Promise.all(batch));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      if (pdfDoc !== doc) return;
+      maxId = Math.max(maxId, nextAnnoId);
+      // Assign IDs after scanning, including any notes already added by the reader.
       for (const result of results) {
         if (!result || !result.annotations.length) continue;
         const pageKey = String(result.pageNum);
@@ -1400,6 +1505,8 @@ function goToPageNumber(n){
           if (anno.type === 'comment') normalizeCommentAnnotation(anno);
           anno.id = maxId++;
           annotations[pageKey].push(anno);
+          const slot = pages[anno.page - 1];
+          if (slot) addAnnotationElement(slot.layer, anno.page, anno, { addToState: false });
         }
       }
       
@@ -1517,7 +1624,11 @@ function goToPageNumber(n){
       nextAnnoId = 1;
       deletedPdfThreads.length = 0;
 
-      await importPdfComments();
+      const doc = pdfDoc;
+      defaultPageBox = (await doc.getPage(1)).getViewport({ scale: 1 });
+      cancelAllPageRenders();
+      pagesEl.replaceChildren();
+      pages.length = 0;
 
       readerMode = false;
       currentPageIndex = 0;
@@ -1533,9 +1644,12 @@ function goToPageNumber(n){
         readerPrevScale = 1;
       }
 
-      // Use windowing - only render visible pages initially
+      for (let i = 1; i <= doc.numPages; i++) ensurePageSlot(i);
+      applyReaderLayout();
+      mainEl.scrollTop = mainEl.scrollLeft = 0;
       await renderWindowAroundCurrent();
-      rehydrateAnnotations();
+      // Imported notes must not block the first visible page.
+      void importPdfComments(doc).catch(err => console.warn('PDF comment import failed', err));
       updatePageInfo();
       setTool('select');
       hideTextToolbar();
@@ -2995,8 +3109,26 @@ function goToPageNumber(n){
 
     // Purpose: Sets the current zoom scale and triggers re-render
     function setScale(s) {
-      currentScale = clamp(s, MIN_SCALE, MAX_SCALE);
-      renderAll();
+      const next = clamp(s, MIN_SCALE, MAX_SCALE);
+      if (!pdfDoc || next === currentScale) return;
+      hideLinkPreview();
+      const main = mainEl.getBoundingClientRect();
+      const x = main.left + mainEl.clientWidth / 2;
+      const y = main.top + mainEl.clientHeight / 2;
+      const wrap = pageAtY(y);
+      const before = wrap?.getBoundingClientRect();
+      const fractionX = before ? clamp((x - before.left) / before.width, 0, 1) : 0;
+      const fractionY = before ? clamp((y - before.top) / before.height, 0, 1) : 0;
+      currentScale = next;
+      for (const slot of pages) if (slot) sizePageSlot(slot);
+      if (before && wrap) {
+        const after = wrap.getBoundingClientRect();
+        mainEl.scrollTop += after.top - before.top + fractionY * (after.height - before.height);
+        mainEl.scrollLeft += after.left - before.left + fractionX * (after.width - before.width);
+        currentPageIndex = Number(wrap.dataset.page) - 1;
+      }
+      updatePageInfo();
+      void renderWindowAroundCurrent();
     }
 
     // Purpose: Zooms in to the next zoom step
@@ -3874,22 +4006,14 @@ goToPage = function (d) { _origGoToPage(d); syncInfoBoxes(); };
 
         const prevBase = defaultWidthScale;
         const newBase = await computeWidthScale(DEFAULT_WIDTH_FRACTION);
-        if (Number.isFinite(newBase)) {
-          const atDefault = !readerMode && Math.abs(currentScale - prevBase) < 0.01;
-          defaultWidthScale = newBase;
-          if (atDefault) {
-            currentScale = newBase;
-          }
-        }
-
+        const atDefault = !readerMode && Math.abs(currentScale - prevBase) < 0.01;
+        if (Number.isFinite(newBase)) defaultWidthScale = newBase;
         if (readerMode) {
-          currentScale = await computeReaderFitScale();
-          await renderAll();
-          updatePageInfo();
+          setScale(await computeReaderFitScale());
           updateToolbarStates();
-        } else {
-          await renderAll();
-          updatePageInfo();
+        } else if (atDefault && Number.isFinite(newBase)) {
+          setScale(newBase);
         }
+        updateCurrentPageFromScroll();
       }, 120);
     });

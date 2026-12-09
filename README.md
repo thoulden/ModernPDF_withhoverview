@@ -35,9 +35,11 @@ ModernPDF is an ultralightweight PDF reader that supports just enough annotation
 ## Fork Features
 
 ### Link Hover Preview
-Hover over an internal link to preview its destination without moving the current page. The preview renders the original PDF at up to 840 CSS pixels wide and strips the page margins when it can identify a numbered statement. For a proposition or theorem followed by a recognizable proof or another numbered statement, it crops to the statement instead of displaying a fixed slice of the page. Other links and ambiguous layouts show a labeled **Context preview**.
+Hover over an internal link to preview its destination without moving the current page. The preview renders the original PDF at up to 840 CSS pixels wide and strips the page margins when it can identify a numbered statement. For a proposition, theorem, or example with a recognizable ending, it crops to the statement instead of displaying a fixed slice of the page. Numbered display equations and figures with captions below them can get dedicated crops too. Ambiguous layouts show a labeled **Context preview**.
 
 Move the pointer into a long preview to scroll it without scrolling the document. Move away or press **Esc** to close it. Clicking a PDF link still follows the link. The change is contained in the viewer; this fork retains upstream PDF-opening and interception behavior.
+
+Zoom retains the point at the center of the reading pane rather than restoring a percentage of total document height. Page layout updates in place, only nearby pages are repainted, and importing existing PDF comments no longer blocks the first page.
 
 ### Presentation Mode
 Click the presentation button (bottom left) to enter fullscreen presentation mode. Pages are scaled to fit the screen. Press Escape or click the button again to exit.
