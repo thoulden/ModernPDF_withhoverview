@@ -779,50 +779,25 @@
   border: 1px solid #ccc;
   border-radius: 6px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
-  padding: 0;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-  max-width: 450px;
-  overflow: hidden;
+  box-sizing: border-box;
+  max-width: calc(100vw - 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
-.link-preview-tooltip.visible {
-  opacity: 1;
-}
-
-.link-preview-tooltip.external-link {
-  padding: 8px 12px;
-  font-family: var(--font-sans);
-  font-size: 0.85rem;
-  color: #333;
-  max-width: 400px;
-  word-break: break-all;
-}
-
-.link-preview-tooltip.external-link::before {
-  content: 'External link: ';
-  font-weight: 600;
-  color: #666;
-}
-
-.link-preview-tooltip.citation-preview {
-  padding: 12px 16px;
-  font-family: var(--font-serif);
-  font-size: 0.9rem;
-  color: #333;
-  max-width: 500px;
-  line-height: 1.5;
-}
-
-.link-preview-tooltip.citation-preview .citation-text {
-  margin: 0;
-  text-align: left;
+.link-preview-tooltip[hidden] {
+  display: none;
 }
 
 .link-preview-tooltip canvas {
   display: block;
-  border-radius: 5px;
+}
+
+.link-preview-caption {
+  padding: 8px 12px;
+  border-bottom: 1px solid #e3e3e3;
+  font: 0.8125rem var(--font-sans);
+  color: #555;
 }
 
 .link-preview-loading {

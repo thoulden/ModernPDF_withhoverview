@@ -128,13 +128,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
             }
           });
 
-          // Add hover preview handlers
-          element.addEventListener('mouseenter', (ev) => {
-            handleLinkMouseEnter(element, ev);
-          });
-          element.addEventListener('mouseleave', () => {
-            handleLinkMouseLeave(element);
-          });
+          bindLinkPreview(element);
         }
       },
       goToDestination(dest) {
@@ -163,369 +157,272 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
     // ===========================================
     // Link Hover Preview Feature
     // ===========================================
-    let linkPreviewTooltip = null;
-    let linkPreviewCanvas = null;
-    let linkPreviewCtx = null;
-    let linkPreviewTimeout = null;
-    let currentPreviewElement = null;
+    const PREVIEW_DELAY_MS = 180;
+    const PREVIEW_LEAVE_MS = 180;
+    const PREVIEW_EDGE = 12;
+    const PREVIEW_GAP = 8;
+    const PREVIEW_MAX_WIDTH = 840;
+    const PREVIEW_MAX_SCALE = 1.9;
+    const STATEMENT = /^(Proposition|Prop\.?|Theorem|Thm\.?|Lemma|Corollary|Definition|Remark|Example|Claim|Fact|Assumption|Axiom)\s+([A-Z]?\d+(?:\.\d+)*)\b/i;
+    const PROOF = /^Proof(?:\s+of\b|\s*[.:]|$)/i;
+    const statementTypes = { prop: 'proposition', thm: 'theorem', lem: 'lemma', def: 'definition' };
+    const otherReferenceTypes = /^(?:equation|eq|section|sec|subsection|chapter|figure|fig|table|tab|footnote|appendix|cite|citation)\./i;
+    const statementType = name => {
+      const key = name.toLowerCase().replace(/\.$/, '');
+      return statementTypes[key] || key;
+    };
+    let linkPreviewTooltip;
+    let linkPreviewShowTimer;
+    let linkPreviewHideTimer;
+    let activePreview;
+    const previewLines = new WeakMap();
 
-    // Preview dimensions (in CSS pixels)
-    const PREVIEW_WIDTH = 400;
-    const PREVIEW_HEIGHT = 250;
-    const PREVIEW_DELAY_MS = 200;
-
-    // Purpose: Creates the tooltip element for link hover previews
     function ensureLinkPreviewTooltip() {
       if (linkPreviewTooltip) return linkPreviewTooltip;
-
       linkPreviewTooltip = document.createElement('div');
       linkPreviewTooltip.className = 'link-preview-tooltip';
+      linkPreviewTooltip.hidden = true;
+      linkPreviewTooltip.addEventListener('mouseenter', () => clearTimeout(linkPreviewHideTimer));
+      linkPreviewTooltip.addEventListener('mouseleave', event => {
+        if (!activePreview?.element.contains(event.relatedTarget)) schedulePreviewHide();
+      });
       document.body.appendChild(linkPreviewTooltip);
-
       return linkPreviewTooltip;
     }
 
-    // Purpose: Hides the link preview tooltip
     function hideLinkPreview() {
-      if (linkPreviewTimeout) {
-        clearTimeout(linkPreviewTimeout);
-        linkPreviewTimeout = null;
-      }
-      currentPreviewElement = null;
+      clearTimeout(linkPreviewShowTimer);
+      clearTimeout(linkPreviewHideTimer);
+      const renderTask = activePreview?.renderTask;
+      activePreview = null;
+      renderTask?.cancel();
       if (linkPreviewTooltip) {
-        linkPreviewTooltip.classList.remove('visible');
-        linkPreviewTooltip.classList.remove('external-link');
+        linkPreviewTooltip.hidden = true;
+        linkPreviewTooltip.replaceChildren();
       }
     }
 
-    // Purpose: Positions the tooltip near the link but within viewport
+    function schedulePreviewHide() {
+      clearTimeout(linkPreviewHideTimer);
+      linkPreviewHideTimer = setTimeout(hideLinkPreview, PREVIEW_LEAVE_MS);
+    }
+
     function positionTooltip(tooltip, linkRect) {
-      // First make it visible but transparent to measure
-      tooltip.style.visibility = 'hidden';
-      tooltip.style.display = 'block';
-
-      const tooltipRect = tooltip.getBoundingClientRect();
-      const viewportWidth = window.innerWidth;
-      const viewportHeight = window.innerHeight;
-
-      // Default: position below and slightly to the right of the link
-      let left = linkRect.left;
-      let top = linkRect.bottom + 8;
-
-      // If tooltip goes off right edge, align to right edge of link
-      if (left + tooltipRect.width > viewportWidth - 10) {
-        left = viewportWidth - tooltipRect.width - 10;
-      }
-
-      // If tooltip goes off bottom, show above the link
-      if (top + tooltipRect.height > viewportHeight - 10) {
-        top = linkRect.top - tooltipRect.height - 8;
-      }
-
-      // Ensure not off left edge
-      if (left < 10) left = 10;
-
-      // Ensure not off top edge
-      if (top < 10) top = 10;
-
-      tooltip.style.left = `${left}px`;
-      tooltip.style.top = `${top}px`;
-      tooltip.style.visibility = '';
+      const below = window.innerHeight - linkRect.bottom - PREVIEW_EDGE - PREVIEW_GAP;
+      const above = linkRect.top - PREVIEW_EDGE - PREVIEW_GAP;
+      const wanted = Math.min(tooltip.scrollHeight + 2, window.innerHeight * 0.68);
+      const useBelow = below >= wanted || below >= above;
+      tooltip.style.maxHeight = `${Math.max(0, Math.min(wanted, useBelow ? below : above))}px`;
+      const rect = tooltip.getBoundingClientRect();
+      tooltip.style.left = `${Math.max(PREVIEW_EDGE, Math.min(linkRect.left, window.innerWidth - rect.width - PREVIEW_EDGE))}px`;
+      tooltip.style.top = `${useBelow ? linkRect.bottom + PREVIEW_GAP : linkRect.top - PREVIEW_GAP - rect.height}px`;
     }
 
-    // Purpose: Renders a preview of an internal link destination
-    async function showInternalLinkPreview(dest, linkRect) {
-      if (!pdfDoc) return;
+    // Use the same viewport coordinate system for the destination, text, and canvas.
+    // Reassemble split-font fragments (e.g. “Proposition 1.20.” followed by italics).
+    async function readPreviewLines(page, viewport) {
+      const content = await page.getTextContent();
+      const fragments = [];
+      for (const { str, transform, width, fontName, dir } of content.items) {
+        if (!str?.trim() || dir === 'ttb' || width <= 0) continue;
+        const [a, b, c, d, x, y] = pdfjsLib.Util.transform(viewport.transform, transform);
+        if (a <= 0 || Math.abs(b) > Math.abs(a) * 0.1) continue;
+        const fontSize = Math.hypot(c, d);
+        const style = content.styles[fontName];
+        const ascent = Math.min(1.2, Math.max(0.75, style?.ascent ?? 0.85));
+        const descent = Math.min(0.4, Math.max(0.22, -(style?.descent ?? -0.22)));
+        fragments.push({
+          text: str.trim(), x, y, size: fontSize,
+          right: x + width * Math.hypot(viewport.transform[0], viewport.transform[1]),
+          top: y - fontSize * ascent, bottom: y + fontSize * descent
+        });
+      }
+      fragments.sort((a, b) => a.y - b.y);
+      const rows = [];
+      for (const fragment of fragments) {
+        const row = rows.at(-1);
+        if (row && Math.abs(row.y - fragment.y) <= Math.max(1, Math.min(row.size, fragment.size) * 0.32)
+            && Math.min(row.size, fragment.size) >= Math.max(row.size, fragment.size) * 0.73) {
+          row.fragments.push(fragment);
+        } else {
+          rows.push({ y: fragment.y, size: fragment.size, fragments: [fragment] });
+        }
+      }
+      return rows.map(row => {
+        const parts = row.fragments.sort((a, b) => a.x - b.x);
+        let text = '';
+        for (let i = 0; i < parts.length; i++) {
+          if (i && parts[i].x - parts[i - 1].right > row.size * 0.10) text += ' ';
+          text += parts[i].text;
+        }
+        return {
+          text, y: row.y, left: parts[0].x,
+          right: Math.max(...parts.map(part => part.right)),
+          top: Math.min(...parts.map(part => part.top)),
+          bottom: Math.max(...parts.map(part => part.bottom))
+        };
+      });
+    }
 
+    function findStatement(lines, anchor, dest) {
+      if (typeof dest === 'string' && otherReferenceTypes.test(dest)) return null;
+      const named = typeof dest === 'string' && dest.match(/^([a-z]+)\.([A-Z]?\d+(?:\.\d+)*)$/i);
+      const candidates = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const match = line.text.match(STATEMENT);
+        if (!match) continue;
+        // Shared LaTeX counters can name a proposition “thm.1.20”.
+        const exact = named && match[2] === named[2]
+          && (named[1].toLowerCase() === 'thm' || statementType(match[1]) === statementType(named[1]));
+        const distance = anchor ? Math.abs(line.top - anchor.y) : Infinity;
+        if (exact || distance <= 25) candidates.push({ i, exact, distance });
+      }
+      candidates.sort((a, b) => Number(Boolean(b.exact)) - Number(Boolean(a.exact)) || a.distance - b.distance);
+      const start = candidates[0]?.i;
+      if (start === undefined) return null;
+
+      const heading = lines[start];
+      const end = lines.findIndex((line, i) => i > start && Math.abs(line.left - heading.left) <= 42
+        && (PROOF.test(line.text) || STATEMENT.test(line.text)));
+      if (end < 0) return { heading };
+      const body = lines.slice(start, end);
+      // Do not claim an exact crop if another column may share these rows.
+      if (body.some(line => line.left < heading.left - 55)) return { heading };
+      const bottom = Math.max(...body.map(line => line.bottom));
+      if (bottom >= lines[end].top) return { heading };
+      return {
+        heading,
+        bounds: {
+          left: Math.min(...body.map(line => line.left)) - 12,
+          right: Math.max(...body.map(line => line.right)) + 12,
+          top: heading.top - 5,
+          bottom: Math.min(bottom + 5, lines[end].top)
+        }
+      };
+    }
+
+    function destinationPoint(viewport, pageView, dest) {
+      const type = dest[1]?.name ?? dest[1];
+      const top = type === 'XYZ' ? dest[3] :
+        type === 'FitH' || type === 'FitBH' ? dest[2] : type === 'FitR' ? dest[5] : null;
+      if (!Number.isFinite(top)) return null;
+      const left = (type === 'XYZ' || type === 'FitR') && Number.isFinite(dest[2]) ? dest[2] : pageView[0];
+      const [x, y] = viewport.convertToViewportPoint(left, top);
+      return { x, y };
+    }
+
+    function showPreviewContent(tooltip, request, ...children) {
+      if (activePreview !== request || pdfDoc !== request.doc || !request.element.isConnected) return;
+      tooltip.replaceChildren(...children);
+      tooltip.scrollTop = 0;
+      tooltip.style.maxHeight = 'none';
+      tooltip.hidden = false;
+      positionTooltip(tooltip, request.element.getBoundingClientRect());
+    }
+
+    function previewNotice(text, className = 'link-preview-loading') {
+      const notice = document.createElement('div');
+      notice.className = className;
+      notice.textContent = text;
+      return notice;
+    }
+
+    async function showInternalLinkPreview(dest, request) {
       const tooltip = ensureLinkPreviewTooltip();
-      tooltip.classList.remove('external-link');
-
-      // Show loading state
-      tooltip.innerHTML = '<div class="link-preview-loading">Loading preview...</div>';
-      positionTooltip(tooltip, linkRect);
-      tooltip.classList.add('visible');
-
+      const { doc } = request;
+      showPreviewContent(tooltip, request, previewNotice('Loading preview…'));
       try {
-        // Resolve the destination to get page number and coordinates
-        let explicitDest = dest;
-        console.log('[LinkPreview] Raw destination:', dest, 'Type:', typeof dest, 'IsArray:', Array.isArray(dest));
-
-        // If dest is a string (named destination), resolve it
-        if (typeof dest === 'string') {
-          explicitDest = await pdfDoc.getDestination(dest);
-          console.log('[LinkPreview] Resolved named dest:', explicitDest);
-          if (!explicitDest) {
-            tooltip.innerHTML = '<div class="link-preview-loading">Could not resolve destination</div>';
-            return;
-          }
-        }
-
-        // If dest is already an array (explicit destination), use it directly
-        if (!Array.isArray(explicitDest)) {
-          console.log('[LinkPreview] Destination is not an array:', explicitDest);
-          tooltip.innerHTML = '<div class="link-preview-loading">Invalid destination format</div>';
-          return;
-        }
-
-        console.log('[LinkPreview] Explicit destination array:', explicitDest);
-
-        // explicitDest format: [pageRef, type, ...params]
-        // type can be: XYZ, Fit, FitH, FitV, FitR, FitB, FitBH, FitBV
+        const explicitDest = typeof dest === 'string' ? await doc.getDestination(dest) : dest;
+        if (!Array.isArray(explicitDest)) throw new Error('Unknown PDF destination');
         const ref = explicitDest[0];
-        const destTypeObj = explicitDest[1];
-        const destType = destTypeObj?.name || destTypeObj;
-        console.log('[LinkPreview] Page ref:', ref, 'Type:', typeof ref, 'DestType:', destType, 'Full dest:', JSON.stringify(explicitDest));
+        const index = Number.isInteger(ref) ? ref : await doc.getPageIndex(ref);
+        const page = await doc.getPage(index + 1);
+        if (activePreview !== request || pdfDoc !== doc) return;
 
-        // Get page index - handle both direct page numbers and ref objects
-        let pageIndex;
-        if (typeof ref === 'number') {
-          pageIndex = ref;
-        } else if (ref && typeof ref === 'object') {
-          pageIndex = await pdfDoc.getPageIndex(ref);
-        } else {
-          console.log('[LinkPreview] Could not resolve page ref');
-          tooltip.innerHTML = '<div class="link-preview-loading">Could not resolve page</div>';
-          return;
-        }
-        console.log('[LinkPreview] Resolved page index:', pageIndex);
-        const pageNum = pageIndex + 1;
+        const base = page.getViewport({ scale: 1 });
+        const point = destinationPoint(base, page.view, explicitDest);
+        if (!previewLines.has(page)) previewLines.set(page, readPreviewLines(page, base).catch(() => []));
+        const lines = await previewLines.get(page);
+        if (activePreview !== request || pdfDoc !== doc || !request.element.isConnected) return;
+        const statement = findStatement(lines, point, dest);
+        const targetTop = statement ? statement.heading.top - 5 : point ? point.y - 18 : 0;
+        const contextTop = Math.max(0, Math.min(base.height - 35, targetTop));
+        const bounds = statement?.bounds || {
+          left: 0, right: base.width, top: contextTop, bottom: Math.min(base.height, contextTop + 260)
+        };
+        const left = Math.max(0, bounds.left);
+        const top = Math.max(0, bounds.top);
+        const width = Math.min(base.width, bounds.right) - left;
+        const height = Math.min(base.height, bounds.bottom) - top;
+        const cssScale = Math.min(PREVIEW_MAX_SCALE, Math.min(PREVIEW_MAX_WIDTH,
+          window.innerWidth - PREVIEW_EDGE * 2 - 4) / width);
+        if (!(width > 0 && height > 0 && cssScale > 0)) throw new Error('Empty PDF preview');
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        const scale = cssScale * pixelRatio;
 
-        // Get the page
-        const page = await pdfDoc.getPage(pageNum);
-        const baseViewport = page.getViewport({ scale: 1 });
-
-        // Parse destination coordinates based on destination type
-        let destY = null;
-        let destX = null;
-
-        if (destType === 'XYZ') {
-          // XYZ format: [ref, {name: 'XYZ'}, left, top, zoom]
-          destX = explicitDest[2];
-          destY = explicitDest[3];
-          console.log('[LinkPreview] XYZ coords - X:', destX, 'Y:', destY);
-        } else if (destType === 'FitH' || destType === 'FitBH') {
-          // FitH format: [ref, {name: 'FitH'}, top]
-          destY = explicitDest[2];
-          console.log('[LinkPreview] FitH coord - Y:', destY);
-        } else if (destType === 'FitR') {
-          // FitR format: [ref, {name: 'FitR'}, left, bottom, right, top]
-          destY = explicitDest[5]; // top
-          console.log('[LinkPreview] FitR coord - Y:', destY);
-        } else if (destType === 'FitV' || destType === 'FitBV') {
-          // FitV format: [ref, {name: 'FitV'}, left]
-          // No Y coordinate, show from top
-          console.log('[LinkPreview] FitV - no Y coordinate');
-        } else {
-          // Fit, FitB - show whole page
-          console.log('[LinkPreview] Fit type:', destType, '- will search for target text');
-        }
-
-        // If no Y coordinate, try to find it by searching for the destination name in page text
-        if (destY === null && typeof dest === 'string') {
-          console.log('[LinkPreview] Searching for target text from destination:', dest);
-
-          // Parse destination name to get search term
-          // Common patterns: figure.1, equation.49, section.3, table.2, theorem.1
-          const destLower = dest.toLowerCase();
-          let searchPattern = null;
-
-          if (destLower.match(/^(figure|fig)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Figure|Fig\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(equation|eq)\./)) {
-            const num = dest.split('.').pop();
-            // Equations often appear as (1), (49), etc.
-            searchPattern = new RegExp(`(Equation|Eq\\.?|\\()\\s*${num}[\\)\\b]`, 'i');
-          } else if (destLower.match(/^(section|sec)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Section|Sec\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(table|tab)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Table|Tab\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(theorem|thm)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Theorem|Thm\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(lemma|lem)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Lemma|Lem\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(definition|def)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Definition|Def\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(proposition|prop)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Proposition|Prop\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(corollary|cor)\./)) {
-            const num = dest.split('.').pop();
-            searchPattern = new RegExp(`(Corollary|Cor\\.?)\\s*${num}\\b`, 'i');
-          } else if (destLower.match(/^(appendix|app)\./)) {
-            const id = dest.split('.').pop();
-            searchPattern = new RegExp(`(Appendix|App\\.?)\\s*${id}\\b`, 'i');
-          }
-
-          if (searchPattern) {
-            console.log('[LinkPreview] Search pattern:', searchPattern);
-
-            // Get text content and search
-            const textContent = await page.getTextContent();
-            const textItems = textContent.items
-              .filter(item => item.str && item.str.trim())
-              .map(item => ({
-                str: item.str,
-                y: item.transform[5],
-                x: item.transform[4]
-              }));
-
-            // Search for the pattern
-            for (const item of textItems) {
-              if (searchPattern.test(item.str)) {
-                destY = item.y;
-                console.log('[LinkPreview] Found target text:', item.str, 'at Y:', destY);
-                break;
-              }
-            }
-
-            // If not found in single items, try combining nearby items (text might be split)
-            if (destY === null) {
-              // Sort by position and combine nearby items
-              textItems.sort((a, b) => {
-                if (Math.abs(a.y - b.y) > 5) return b.y - a.y;
-                return a.x - b.x;
-              });
-
-              let currentLine = '';
-              let lineY = null;
-              for (const item of textItems) {
-                if (lineY !== null && Math.abs(item.y - lineY) > 5) {
-                  if (searchPattern.test(currentLine)) {
-                    destY = lineY;
-                    console.log('[LinkPreview] Found target in combined line:', currentLine, 'at Y:', destY);
-                    break;
-                  }
-                  currentLine = '';
-                }
-                currentLine += ' ' + item.str;
-                lineY = item.y;
-              }
-              // Check last line
-              if (destY === null && searchPattern.test(currentLine)) {
-                destY = lineY;
-              }
-            }
-          }
-        }
-
-        // Calculate scale to fit preview width
-        const previewScale = PREVIEW_WIDTH / baseViewport.width;
-        const viewport = page.getViewport({ scale: previewScale });
-
-        // Determine the Y offset for the preview region
-        let yOffset = 0;
-        if (destY !== null && destY !== undefined) {
-          // PDF coordinates have origin at bottom-left, canvas has origin at top-left
-          // destY is distance from bottom of page in PDF units
-          // We need to convert to distance from top of page in scaled canvas units
-          const pageHeightPdf = baseViewport.height / 1; // height in PDF units at scale 1
-          const canvasY = (pageHeightPdf - destY) * previewScale;
-
-          console.log('[LinkPreview] Y calculation - pageHeight:', pageHeightPdf, 'destY:', destY, 'canvasY:', canvasY);
-
-          // Position so the destination is near the top of the preview (with small margin)
-          yOffset = Math.max(0, canvasY - 30);
-          // Don't go past the bottom of the page
-          yOffset = Math.min(yOffset, Math.max(0, viewport.height - PREVIEW_HEIGHT));
-
-          console.log('[LinkPreview] Final yOffset:', yOffset);
-        }
-
-        // Create canvas for preview
         const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
-        const previewDpr = window.devicePixelRatio || 1;
-
-        canvas.width = PREVIEW_WIDTH * previewDpr;
-        canvas.height = PREVIEW_HEIGHT * previewDpr;
-        canvas.style.width = `${PREVIEW_WIDTH}px`;
-        canvas.style.height = `${PREVIEW_HEIGHT}px`;
-
-        // Clear and set white background
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        // Scale for DPR and translate to show the relevant region
-        ctx.scale(previewDpr, previewDpr);
-        ctx.translate(0, -yOffset);
-
-        // Render the page
-        await page.render({
-          canvasContext: ctx,
-          viewport: viewport,
-          annotationMode: pdfjsLib?.AnnotationMode?.DISABLE || 0
-        }).promise;
-
-        // Check if we're still showing this preview
-        if (!linkPreviewTooltip.classList.contains('visible')) return;
-
-        // Update tooltip with rendered canvas
-        tooltip.innerHTML = '';
-        tooltip.appendChild(canvas);
-        positionTooltip(tooltip, linkRect);
-
+        canvas.width = Math.ceil(width * scale);
+        canvas.height = Math.ceil(height * scale);
+        canvas.style.width = `${width * cssScale}px`;
+        canvas.style.height = `${height * cssScale}px`;
+        canvas.setAttribute('role', 'img');
+        canvas.setAttribute('aria-label', statement?.bounds ? 'Rendered PDF statement' : 'Rendered PDF context');
+        request.renderTask = page.render({
+          canvasContext: canvas.getContext('2d'),
+          viewport: page.getViewport({ scale }),
+          transform: [1, 0, 0, 1, -left * scale, -top * scale],
+          annotationMode: pdfjsLib.AnnotationMode.DISABLE
+        });
+        await request.renderTask.promise;
+        request.renderTask = null;
+        const children = statement?.bounds ? [canvas] :
+          [previewNotice('Context preview', 'link-preview-caption'), canvas];
+        showPreviewContent(tooltip, request, ...children);
       } catch (err) {
+        if (activePreview !== request || pdfDoc !== doc) return;
         console.warn('Failed to render link preview:', err);
-        tooltip.innerHTML = '<div class="link-preview-loading">Preview unavailable</div>';
+        showPreviewContent(tooltip, request, previewNotice('Preview unavailable'));
       }
     }
 
-    // Purpose: Handles mouseenter on a link element
-    function handleLinkMouseEnter(element, event) {
-      // Clear any pending hide
-      if (linkPreviewTimeout) {
-        clearTimeout(linkPreviewTimeout);
-        linkPreviewTimeout = null;
-      }
-
-      currentPreviewElement = element;
-      const linkRect = element.getBoundingClientRect();
-
-      // Delay before showing preview to avoid flickering on quick mouse movements
-      linkPreviewTimeout = setTimeout(() => {
-        if (currentPreviewElement !== element) return;
-
-        const linkInfo = getLinkDestination(element);
-        // Only show preview for internal links
-        if (!linkInfo || linkInfo.type !== 'internal') {
-          return;
-        }
-
-        console.log('[LinkPreview] Link info:', linkInfo);
-        showInternalLinkPreview(linkInfo.dest, linkRect);
-      }, PREVIEW_DELAY_MS);
-    }
-
-    // Purpose: Handles mouseleave on a link element
-    function handleLinkMouseLeave(element) {
-      if (currentPreviewElement === element) {
+    function bindLinkPreview(element) {
+      if (element.dataset.hoverBound) return;
+      element.dataset.hoverBound = '1';
+      const show = () => {
+        clearTimeout(linkPreviewHideTimer);
+        if (activePreview?.element === element) return;
         hideLinkPreview();
-      }
+        const link = getLinkDestination(element);
+        if (!pdfDoc || link?.type !== 'internal') return;
+        const request = { element, doc: pdfDoc, renderTask: null };
+        activePreview = request;
+        linkPreviewShowTimer = setTimeout(() => showInternalLinkPreview(link.dest, request), PREVIEW_DELAY_MS);
+      };
+      element.addEventListener('mouseenter', show);
+      element.addEventListener('focus', () => { if (element.matches(':focus-visible')) show(); });
+      const leave = () => {
+        if (activePreview?.element !== element) return;
+        clearTimeout(linkPreviewShowTimer);
+        if (linkPreviewTooltip?.hidden === false) schedulePreviewHide();
+        else hideLinkPreview();
+      };
+      element.addEventListener('mouseleave', leave);
+      element.addEventListener('blur', leave);
+      element.addEventListener('click', hideLinkPreview, { capture: true });
     }
+
+    mainEl.addEventListener('scroll', hideLinkPreview, { passive: true });
+    window.addEventListener('resize', hideLinkPreview);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && activePreview) hideLinkPreview();
+    });
 
     // Purpose: Attaches hover handlers to all link annotations in a slot
     function attachLinkHoverHandlers(slot) {
       if (!slot.pdfLayer) return;
 
-      const links = slot.pdfLayer.querySelectorAll('.linkAnnotation a');
-      links.forEach(link => {
-        // Skip if already bound
-        if (link.dataset.hoverBound) return;
-        link.dataset.hoverBound = '1';
-
-        link.addEventListener('mouseenter', (ev) => {
-          handleLinkMouseEnter(link, ev);
-        });
-        link.addEventListener('mouseleave', () => {
-          handleLinkMouseLeave(link);
-        });
-      });
+      slot.pdfLayer.querySelectorAll('.linkAnnotation a').forEach(bindLinkPreview);
     }
 
     // Purpose: Extracts destination info from a link element
@@ -551,8 +448,14 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         return { type: 'external', url: href };
       }
 
-      // Internal link - href is the destination name
-      return { type: 'internal', dest: href };
+      const fragment = href.replace(/^#/, '');
+      if (!fragment) return null;
+      try {
+        if (fragment.startsWith('[')) return { type: 'internal', dest: JSON.parse(fragment) };
+      } catch (_) {
+        // A named destination can start with a bracket.
+      }
+      return { type: 'internal', dest: fragment };
     }
 
     let loadErrorBanner = document.getElementById('loadErrorBanner');
@@ -1597,6 +1500,7 @@ function goToPageNumber(n){
 
     // Purpose: Loads a PDF from byte array and initializes the viewer
     async function loadPdfBytesArray(buf) {
+      hideLinkPreview();
       const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
       const stable = data.slice ? data.slice() : new Uint8Array(data);
       pdfBytes = stable;

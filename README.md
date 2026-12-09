@@ -35,7 +35,9 @@ ModernPDF is an ultralightweight PDF reader that supports just enough annotation
 ## Fork Features
 
 ### Link Hover Preview
-Hover over any internal link (footnotes, equation references, cross-references) to see a rendered preview of the destination content. This is useful for reading academic papers where you want to quickly glance at a footnote or equation without losing your place.
+Hover over an internal link to preview its destination without moving the current page. The preview renders the original PDF at up to 840 CSS pixels wide and strips the page margins when it can identify a numbered statement. For a proposition or theorem followed by a recognizable proof or another numbered statement, it crops to the statement instead of displaying a fixed slice of the page. Other links and ambiguous layouts show a labeled **Context preview**.
+
+Move the pointer into a long preview to scroll it without scrolling the document. Move away or press **Esc** to close it. Clicking a PDF link still follows the link. The change is contained in the viewer; this fork retains upstream PDF-opening and interception behavior.
 
 ### Presentation Mode
 Click the presentation button (bottom left) to enter fullscreen presentation mode. Pages are scaled to fit the screen. Press Escape or click the button again to exit.
