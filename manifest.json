@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "ModernPDF",
-  "version": "1.0.0",
+  "name": "ModernPDF Peek",
+  "version": "1.0.1",
   "description": "Intercepts PDFs and opens them in a custom viewer.",
   "background": {
     "service_worker": "background.js"
@@ -34,7 +34,7 @@
     }
   ],
   "action": {
-    "default_title": "ModernPDF"
+    "default_title": "ModernPDF Peek"
   },
   "web_accessible_resources": [
     {
